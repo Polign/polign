@@ -192,7 +192,12 @@ A call from the model is recorded under its tool call id. When the same call
 runs again, because a checkpointed graph replays its tool node after a crash
 or a process was restored from an earlier snapshot, a call that already
 finished is answered from its recorded result and the tool does not run. A
-call that failed or was abandoned runs again as a new attempt. This needs
+call that failed or was abandoned runs again as a new attempt. An external
+call that is still open may already have happened, so it goes to `resolver`
+first: done is answered without running the tool, and failed runs as a new
+attempt. With no resolver, or when it cannot tell, the tool does not run, the
+model is told to check, and the call stays in `open_actions()`. A pure or
+idempotent call that is still open runs again, with the same key. This needs
 polign-recall 0.26.0 or later.
 
 ## The tools

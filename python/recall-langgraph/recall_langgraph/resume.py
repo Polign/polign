@@ -214,7 +214,9 @@ class RecallResume:
           system and return ``ActionEnd("done")`` or ``ActionEnd("failed")``,
           or None when it cannot tell. Without a resolver, or when it cannot
           tell, the call stays at the top of the briefing as one to check
-          before repeating.
+          before repeating. If the graph makes the same call again (a
+          checkpointed graph replaying its tool node), it goes to ``resolver``
+          too, and is not run unless that says it did not happen.
 
         A tool with an ``idempotency_key`` argument, of any class, gets the
         action's key in it; annotate that argument ``InjectedToolArg``. Pass
@@ -241,6 +243,22 @@ class RecallResume:
             if self._settled is None:
                 self._settled = self.agent.reconcile(self._resolve)
             return self._settled
+
+    def settle_replayed(self, action: Action) -> Action:
+        """Settle one open external call that the graph is making again.
+        Returns it as "done" or "failed" when ``resolver`` can tell, and as
+        "unknown", still open, when it cannot. Durable tools call it instead
+        of running such a call a second time."""
+        with self._settle_lock:
+            end = self._resolver(action) if self._resolver is not None else None
+            if end is None or end.status == "unknown":
+                if action.status != "unknown":
+                    action = self.agent.end_action(
+                        action.seq, "unknown",
+                        resolution=(end.resolution if end else "") or "could not tell whether it happened")
+                return action
+            return self.agent.end_action(action.seq, end.status, result=end.result or None,
+                                         error=end.error or None, resolution=end.resolution or None)
 
     def _resolve(self, action: Action) -> ActionEnd | None:
         tool = self._durable.get(action.tool)

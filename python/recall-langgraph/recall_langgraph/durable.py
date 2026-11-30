@@ -36,6 +36,13 @@ TOOL_TURN_PREFIX = "tool-call:"
 #: abandoned before the latest attempt is used as it is.
 MAX_ATTEMPTS = 100
 
+#: What the model is told when an external call is replayed and nothing can
+#: say whether it happened.
+UNCONFIRMED = (
+    "{tool} was not run again: this call was begun before and may already have run. "
+    "Check whether it took effect before calling {tool} again. Its key is {key}."
+)
+
 Resolver = Callable[[Action], "ActionEnd | None"]
 
 
@@ -65,8 +72,8 @@ class DurableTool(BaseTool):
         raise NotImplementedError("DurableTool runs through invoke")
 
     def invoke(self, input: Any, config: RunnableConfig | None = None, **kwargs: Any) -> Any:
-        action, call_id, input = self._begin(input)
-        if action.status == "done":
+        action, call_id, input, run = self._begin(input)
+        if not run:
             return self._recorded(action, call_id)
         try:
             out = self.inner.invoke(input, config, **kwargs)
@@ -76,8 +83,8 @@ class DurableTool(BaseTool):
         return self._end(action, call_id, out)
 
     async def ainvoke(self, input: Any, config: RunnableConfig | None = None, **kwargs: Any) -> Any:
-        action, call_id, input = await asyncio.to_thread(self._begin, input)
-        if action.status == "done":
+        action, call_id, input, run = await asyncio.to_thread(self._begin, input)
+        if not run:
             return await asyncio.to_thread(self._recorded, action, call_id)
         try:
             out = await self.inner.ainvoke(input, config, **kwargs)
@@ -96,30 +103,55 @@ class DurableTool(BaseTool):
     # begun under it. When LangGraph runs the same call again (a checkpointed
     # graph replaying its tool node after a crash, or a process restored from
     # an earlier snapshot), begin_action answers with the action already
-    # recorded instead of a new one: one that finished is answered from its
-    # recorded result without running the tool, and one still open is run and
-    # closed as before. One that failed or was abandoned is a new attempt,
-    # under the id with "#2", "#3" and so on after it.
+    # recorded instead of a new one:
+    #
+    # - done: answered from its recorded result, without running the tool.
+    # - failed or abandoned: a new attempt, under the id with "#2", "#3" and
+    #   so on after it.
+    # - open, pure or idempotent: run and closed, with the same key.
+    # - open, external: it may already have happened, so it is not run. The
+    #   resolver settles it as it would on a resume; when nothing can tell,
+    #   the model is told so and the action stays open. LangGraph can reach
+    #   the tool node before any briefing, so settle() may not have run yet.
+    #
+    # A new external action is "started", and so is an open one found by a
+    # process restored from an earlier snapshot under the same lease. Only the
+    # records can tell them apart, so they are read before the begin.
 
-    def _begin(self, input: Any) -> tuple[Action, str | None, Any]:
+    def _begin(self, input: Any) -> tuple[Action, str | None, Any, bool]:
+        """The action, the tool call id, the tool's input, and whether to run
+        the tool."""
         is_call = isinstance(input, Mapping) and input.get("type") == "tool_call"
         args = dict(input.get("args") or {}) if is_call else (dict(input) if isinstance(input, Mapping) else {"input": input})
         shown = {k: v for k, v in args.items() if k != KEY_ARG}
         call_id = (input.get("id") or None) if is_call else None
-        action = self.resume.agent.begin_action(self.name, self.action_class, shown, call_id=call_id)
-        attempt = 1
-        while call_id and action.status in ("failed", "abandoned") and attempt < MAX_ATTEMPTS:
+        open_seqs: set[int] = set()
+        if call_id and self.action_class == "external":
+            open_seqs = {a.seq for a in self.resume.agent.pending_actions()}
+        attempt, attempt_id = 1, call_id
+        while True:
+            action = self.resume.agent.begin_action(self.name, self.action_class, shown, call_id=attempt_id)
+            replayed = action.status == "unknown" or (action.status == "started" and action.seq in open_seqs)
+            if replayed and self.action_class == "external":
+                action = self.resume.settle_replayed(action)
+            if action.status not in ("failed", "abandoned") or not call_id or attempt >= MAX_ATTEMPTS:
+                break
             attempt += 1
-            action = self.resume.agent.begin_action(self.name, self.action_class, shown,
-                                                    call_id=f"{call_id}#{attempt}")
+            attempt_id = f"{call_id}#{attempt}"
+        run = action.status != "done" and not (action.status == "unknown" and self.action_class == "external")
         if takes_key(self.inner):
             args[KEY_ARG] = action.key
             input = {**input, "args": args} if is_call else args
-        return action, call_id, input
+        return action, call_id, input, run
 
     def _recorded(self, action: Action, call_id: str | None) -> Any:
-        """The answer of a call that already finished, from its record."""
-        text = action.result
+        """The answer of a call that is not run again, from its record."""
+        if action.status == "unknown":
+            # Not recorded as the call's result: nothing says what that was.
+            return ToolMessage(content=UNCONFIRMED.format(tool=self.name, key=action.key), name=self.name,
+                               tool_call_id=call_id or "", status="error")
+        # A call the resolver settled may have no result, only how it knew.
+        text = action.result or (f"done; {action.resolution}" if action.resolution else "")
         if action.result_ref:
             text = self.resume.agent.fetch_output(action.result_ref).content
         if call_id:

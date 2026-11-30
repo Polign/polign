@@ -174,3 +174,81 @@ def test_a_call_run_again_by_a_new_process_is_answered_from_its_record(data):
             agent.release()
     finally:
         client.close()
+
+
+def test_a_checkpointed_graph_does_not_repeat_an_interrupted_email(data):
+    # The process dies after the email goes out. On the same thread LangGraph
+    # goes straight back to the tool node, before any briefing.
+    from langchain_core.tools import tool
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    collection = new_collection("lg")
+    agent_id = "thread-" + uuid.uuid4().hex[:6]
+    saver, config = InMemorySaver(), {"configurable": {"thread_id": "t"}}
+    sent = []
+    dying = None
+
+    @tool
+    def send_email(subject: str) -> str:
+        """Send an email."""
+        sent.append(subject)
+        if dying is not None:
+            dying._process.kill()
+            raise Killed()
+        return "sent"
+
+    def build(model, resume):
+        return create_react_agent(model, resume.durable([send_email], {"send_email": "external"}), checkpointer=saver,
+                                  pre_model_hook=resume.pre_model_hook, post_model_hook=resume.post_model_hook)
+
+    dying = connect(data, collection)
+    model = ScriptedChatModel([("send_email", {"subject": "Your car is ready"})])
+    graph = build(model, RecallResume(agent_id, client=dying, lease_ttl=5))
+    with pytest.raises(Killed):
+        graph.invoke({"messages": [("user", "Tell Maria.")]}, config, durability="sync")
+    dying.close()
+    dying = None
+
+    with connect(data, collection) as second:
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                resume = RecallResume(agent_id, client=second).open()
+                break
+            except RecallError as exc:
+                assert exc.code == "lease_held" and time.monotonic() < deadline
+                time.sleep(0.5)
+        with resume:
+            graph = build(ScriptedChatModel(["I'll check the sent folder."]), resume)
+            assert graph.get_state(config).next == ("tools",)
+            result = graph.invoke(None, config)
+            assert [a.status for a in resume.open_actions()] == ["unknown"]
+    assert sent == ["Your car is ready"]
+    answer = next(m for m in result["messages"] if m.type == "tool")
+    assert answer.status == "error" and "may already have run" in answer.content
+
+
+def test_an_open_call_under_the_same_lease_is_not_repeated(data):
+    # What a process restored from an earlier snapshot finds: a call begun
+    # under its own lease, still "started", that it does not remember.
+    from langchain_core.tools import tool
+
+    sent = []
+
+    @tool
+    def send_email(subject: str) -> str:
+        """Send an email."""
+        sent.append(subject)
+        return "sent"
+
+    args = {"subject": "Your car is ready"}
+    with connect(data, new_collection("lg")) as client:
+        with RecallResume("restored-" + uuid.uuid4().hex[:6], client=client) as resume:
+            assert resume.agent.begin_action("send_email", "external", args, call_id="call_1").status == "started"
+            [send] = resume.durable([send_email], {"send_email": "external"})
+            answer = send.invoke({"type": "tool_call", "name": "send_email", "args": args, "id": "call_1"})
+            assert answer.status == "error" and sent == []
+            assert [a.status for a in resume.open_actions()] == ["unknown"]
+            # A new call is not held up by the open one.
+            assert send.invoke({"type": "tool_call", "name": "send_email", "args": args, "id": "call_2"}).content == "sent"
+    assert sent == ["Your car is ready"]

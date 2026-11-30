@@ -311,3 +311,104 @@ def test_a_failed_call_run_again_is_a_new_attempt(client, shop):
         charge.invoke(call)
     assert [(a.call_id, a.status) for a in client.actions.values()] == [
         ("call_3", "failed"), ("call_3#2", "failed")]
+
+
+EMAIL = {"to": "maria@example.com", "subject": "Your car is ready"}
+
+
+def test_a_checkpointed_graph_does_not_repeat_an_interrupted_email(client, shop):
+    # The process dies after the email goes out and before the action closes.
+    # On the same thread LangGraph goes straight back to the tool node, so the
+    # tool is called before any briefing settles what the crash left open.
+    saver, config = InMemorySaver(), {"configurable": {"thread_id": "t"}}
+    shop.kill_after = "send_email"
+    resume = RecallResume("shop-1", client=client)
+    graph = agent(ScriptedChatModel([("send_email", EMAIL)]), resume, shop, checkpointer=saver)
+    with pytest.raises(Killed):
+        graph.invoke({"messages": [("user", "Tell Maria.")]}, config, durability="sync")
+    client.held_by = None
+    shop.kill_after = None
+
+    with RecallResume("shop-1", client=client) as resume:
+        model = ScriptedChatModel(["I'll check the sent folder."])
+        graph = agent(model, resume, shop, checkpointer=saver)
+        assert graph.get_state(config).next == ("tools",)
+        result = graph.invoke(None, config)
+        assert [a.status for a in resume.open_actions()] == ["unknown"]
+    assert shop.sent == ["Your car is ready"]
+    answer = next(m for m in result["messages"] if m.type == "tool")
+    assert answer.status == "error" and "may already have run" in answer.content
+
+
+def begun_before_a_rollback(client, resume, call_id="call_7"):
+    """The records hold a begun call that this process does not remember: it
+    was restored from a snapshot taken before the call, under the same lease."""
+    return resume.agent.begin_action("send_email", "external", EMAIL, call_id=call_id)
+
+
+def test_a_restored_process_does_not_repeat_an_open_external_call(client, shop):
+    with RecallResume("shop-1", client=client) as resume:
+        begun_before_a_rollback(client, resume)
+        send = resume.durable(shop.tools(), CLASSES)[2]
+        for _ in range(2):  # however often it is replayed
+            answer = send.invoke(tool_call("send_email", EMAIL, "call_7"))
+            assert answer.status == "error" and answer.tool_call_id == "call_7"
+        assert [(a.call_id, a.status) for a in resume.open_actions()] == [("call_7", "unknown")]
+    assert shop.sent == []
+
+
+async def test_a_restored_process_does_not_repeat_an_open_external_call_async(client, shop):
+    async with RecallResume("shop-1", client=client) as resume:
+        begun_before_a_rollback(client, resume)
+        send = resume.durable(shop.tools(), CLASSES)[2]
+        answer = await send.ainvoke(tool_call("send_email", EMAIL, "call_7"))
+    assert shop.sent == [] and answer.status == "error"
+
+
+def test_the_resolver_answers_a_replayed_call_that_happened(client, shop):
+    seen = []
+
+    def sent_folder(action):
+        seen.append(action.call_id)
+        return ActionEnd("done", resolution="found in the sent folder")
+
+    with RecallResume("shop-1", client=client, resolver=sent_folder) as resume:
+        begun_before_a_rollback(client, resume)
+        send = resume.durable(shop.tools(), CLASSES)[2]
+        call = tool_call("send_email", EMAIL, "call_7")
+        answers = [send.invoke(call), send.invoke(call)]
+    assert shop.sent == [] and seen == ["call_7"]
+    assert [(a.status, a.content) for a in answers] == [("success", "done; found in the sent folder")] * 2
+    assert [a.status for a in client.actions.values()] == ["done"]
+
+
+def test_a_replayed_call_the_resolver_says_did_not_happen_runs_once(client, shop):
+    def sent_folder(action):
+        return ActionEnd("failed", resolution="not in the sent folder")
+
+    with RecallResume("shop-1", client=client, resolver=sent_folder) as resume:
+        begun_before_a_rollback(client, resume)
+        send = resume.durable(shop.tools(), CLASSES)[2]
+        call = tool_call("send_email", EMAIL, "call_7")
+        assert [send.invoke(call).content for _ in range(2)] == ["sent", "sent"]
+    assert shop.sent == ["Your car is ready"]
+    assert [(a.call_id, a.status) for a in client.actions.values()] == [("call_7", "failed"), ("call_7#2", "done")]
+
+
+def test_an_open_later_attempt_is_not_repeated_either(client, shop):
+    with RecallResume("shop-1", client=client) as resume:
+        first = begun_before_a_rollback(client, resume)
+        resume.agent.end_action(first.seq, "failed", error="timed out")
+        begun_before_a_rollback(client, resume, "call_7#2")
+        send = resume.durable(shop.tools(), CLASSES)[2]
+        assert send.invoke(tool_call("send_email", EMAIL, "call_7")).status == "error"
+    assert shop.sent == []
+
+
+def test_an_open_idempotent_call_run_again_keeps_its_key(client, shop):
+    with RecallResume("shop-1", client=client) as resume:
+        args = {"invoice": "inv-9", "total": 90}
+        begun = resume.agent.begin_action("save_invoice", "idempotent", args, call_id="call_9")
+        save = resume.durable(shop.tools(), CLASSES)[1]
+        assert save.invoke(tool_call("save_invoice", args, "call_9")).content == "saved inv-9"
+    assert list(shop.invoices) == [begun.key]
