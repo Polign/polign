@@ -12,7 +12,7 @@ from langchain_core.messages import ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool
 from langgraph.errors import GraphBubbleUp
-from polign_recall import Action, ActionEnd
+from polign_recall import Action, ActionEnd, RolledBack
 
 if TYPE_CHECKING:
     from .resume import RecallResume
@@ -43,7 +43,23 @@ UNCONFIRMED = (
     "Check whether it took effect before calling {tool} again. Its key is {key}."
 )
 
+#: What the model reads when a durable tool is not run because this process
+#: was restored from an earlier snapshot and has only now caught up.
+NOT_RUN_ROLLED_BACK = (
+    "{tool} was not run. This process was restored from an earlier point, and you asked for this call "
+    "before reading what had already happened. Read it, then decide whether {tool} is still needed.\n\n{caught_up}"
+)
+
 Resolver = Callable[[Action], "ActionEnd | None"]
+
+
+class _HeldBack(Exception):
+    """A call not begun: the model has to read what it caught up on first."""
+
+    def __init__(self, caught_up: str, call_id: str | None):
+        super().__init__(caught_up)
+        self.caught_up = caught_up
+        self.call_id = call_id
 
 
 def tool_turn_id(call_id: str) -> str:
@@ -72,7 +88,10 @@ class DurableTool(BaseTool):
         raise NotImplementedError("DurableTool runs through invoke")
 
     def invoke(self, input: Any, config: RunnableConfig | None = None, **kwargs: Any) -> Any:
-        action, call_id, input, run = self._begin(input)
+        try:
+            action, call_id, input, run = self._begin(input)
+        except _HeldBack as held:
+            return self._held_back(held)
         if not run:
             return self._recorded(action, call_id)
         try:
@@ -83,7 +102,10 @@ class DurableTool(BaseTool):
         return self._end(action, call_id, out)
 
     async def ainvoke(self, input: Any, config: RunnableConfig | None = None, **kwargs: Any) -> Any:
-        action, call_id, input, run = await asyncio.to_thread(self._begin, input)
+        try:
+            action, call_id, input, run = await asyncio.to_thread(self._begin, input)
+        except _HeldBack as held:
+            return self._held_back(held)
         if not run:
             return await asyncio.to_thread(self._recorded, action, call_id)
         try:
@@ -117,6 +139,13 @@ class DurableTool(BaseTool):
     # A new external action is "started", and so is an open one found by a
     # process restored from an earlier snapshot under the same lease. Only the
     # records can tell them apart, so they are read before the begin.
+    #
+    # A call under a new id from a restored process is refused by Recall: the
+    # records are ahead of it. The model asked for the call without knowing
+    # what had already happened, so it is not begun and not run. The model is
+    # given what the agent caught up on as the call's result and asks again if
+    # it still wants it. The other calls of the same model turn are held back
+    # the same way, until the model has been briefed.
 
     def _begin(self, input: Any) -> tuple[Action, str | None, Any, bool]:
         """The action, the tool call id, the tool's input, and whether to run
@@ -125,6 +154,16 @@ class DurableTool(BaseTool):
         args = dict(input.get("args") or {}) if is_call else (dict(input) if isinstance(input, Mapping) else {"input": input})
         shown = {k: v for k, v in args.items() if k != KEY_ARG}
         call_id = (input.get("id") or None) if is_call else None
+        unread = self.resume.unread_catch_up()
+        if unread is not None:
+            raise _HeldBack(unread, call_id)
+        try:
+            return self._begin_action(input, is_call, args, shown, call_id)
+        except RolledBack as exc:
+            raise _HeldBack(self.resume.rolled_back(exc), call_id) from None
+
+    def _begin_action(self, input: Any, is_call: bool, args: dict[str, Any], shown: dict[str, Any],
+                      call_id: str | None) -> tuple[Action, str | None, Any, bool]:
         open_seqs: set[int] = set()
         if call_id and self.action_class == "external":
             open_seqs = {a.seq for a in self.resume.agent.pending_actions()}
@@ -143,6 +182,12 @@ class DurableTool(BaseTool):
             args[KEY_ARG] = action.key
             input = {**input, "args": args} if is_call else args
         return action, call_id, input, run
+
+    def _held_back(self, held: _HeldBack) -> Any:
+        text = NOT_RUN_ROLLED_BACK.format(tool=self.name, caught_up=held.caught_up)
+        if held.call_id:
+            return ToolMessage(content=text, name=self.name, tool_call_id=held.call_id, status="error")
+        return text
 
     def _recorded(self, action: Action, call_id: str | None) -> Any:
         """The answer of a call that is not run again, from its record."""
@@ -186,9 +231,9 @@ class DurableTool(BaseTool):
             self.resume.record_tool_result(call_id, self.name, text)
         if isinstance(out, ToolMessage) and out.status == "error":
             # A ToolException the tool handled itself comes back as content.
-            self.resume.agent.end_action(action.seq, "failed", error=text)
+            self.resume.write(lambda: self.resume.agent.end_action(action.seq, "failed", error=text))
         else:
-            self.resume.agent.end_action(action.seq, "done", result=text)
+            self.resume.write(lambda: self.resume.agent.end_action(action.seq, "done", result=text))
         return out
 
 

@@ -2,7 +2,10 @@
 
 Keeps one agent's records in memory: its turns, working state, pointers,
 outputs and actions, and a lease that a second resume cannot take while it is
-held. Resuming settles open actions the way the server does: interrupted pure
+held. Each agent keeps the position it has seen, as the real client does: a
+write that makes a new record from behind the records raises ``RolledBack``,
+and ``catch_up`` reports what came after. A test restores a process from an
+earlier snapshot by setting ``agent.seen`` back. Resuming settles open actions the way the server does: interrupted pure
 actions are abandoned and external ones marked unknown.
 """
 
@@ -11,8 +14,8 @@ import hashlib
 import json
 import threading
 
-from polign_recall import (Action, Output, OutputRef, Pointer, RecallError, ResumeContext, ResumedAgent, Turn,
-                           WorkingState)
+from polign_recall import (Action, Output, OutputRef, Pointer, Position, RecallError, ResumeContext, ResumedAgent,
+                           RolledBack, SinceReport, Turn, WorkingState)
 
 
 class FakeClient:
@@ -36,13 +39,18 @@ class FakeClient:
             self.resumes.append({"agent_id": agent_id, **options})
             agent = FakeAgent(self, agent_id)
             self.held_by = agent
+            self.catch_ups = getattr(self, "catch_ups", 0)
         for seq, action in list(self.actions.items()):
             if action.status == "started" and action.class_ == "pure":
                 self.actions[seq] = dataclasses.replace(action, status="abandoned")
             elif action.status == "started" and action.class_ == "external":
                 self.actions[seq] = dataclasses.replace(action, status="unknown")
         agent.context = self.context(agent_id)
+        agent.seen = self.position()
         return agent
+
+    def position(self):
+        return Position(len(self.turns), len(self.actions), self.state.version)
 
     def context(self, agent_id):
         recent = "\n".join(f"[{t.role} #{t.seq}] {t.content}" for t in self.turns[-3:])
@@ -62,25 +70,50 @@ class FakeAgent:
         self.agent_id = agent_id
         self.context: ResumeContext | None = None
         self.released = 0
+        self.seen = Position()
+
+    @property
+    def position(self):
+        return self.seen
+
+    def _new_record(self):
+        """Called before a write that makes a new record."""
+        records = self.client.position()
+        if self.seen != records:
+            raise RolledBack(f"recall: the agent's records are ahead of this process: at {self.seen}, records at {records}",
+                             at=self.seen, position=records)
+
+    def catch_up(self, token_budget=None):
+        records, seen = self.client.position(), self.seen
+        lines = [f"[{t.role} #{t.seq}] {t.content}" for t in self.client.turns[seen.turns:]]
+        lines += [f"{a.tool}({a.args}) is {a.status}: {a.result}" for a in list(self.client.actions.values())[seen.actions:]]
+        briefing = "You were restored from an earlier point. Since then:\n" + "\n".join(lines) if lines else ""
+        self.seen = records
+        self.client.catch_ups += 1
+        return SinceReport(from_=seen, position=records, briefing=briefing)
 
     def record_turn(self, role, content, name=None, message_id=None, brief=None):
         # As Recall does: a message id already recorded answers with that turn.
         for turn in self.client.turns:
             if message_id and turn.message_id == message_id:
                 return turn
+        self._new_record()
         turn = Turn(seq=len(self.client.turns) + 1, role=role, content=content, name=name or "",
                     message_id=message_id or "", brief=brief or "")
         self.client.turns.append(turn)
+        self.seen = self.client.position()
         return turn
 
     def recent_turns(self, limit=None):
         return self.client.turns[-(limit or 20):]
 
     def update_working_state(self, **fields):
+        self._new_record()
         current = self.client.state
         merged = {**current.__dict__, **{k: tuple(v) if isinstance(v, list) else v for k, v in fields.items()}}
         merged["version"] = current.version + 1
         self.client.state = WorkingState(**merged)
+        self.seen = self.client.position()
         return self.client.state
 
     def milestone(self, name, progress=None):
@@ -109,11 +142,13 @@ class FakeAgent:
                 return action
         if args is not None and not isinstance(args, str):
             args = json.dumps(args, sort_keys=True, default=str)
+        self._new_record()
         seq = len(self.client.actions) + 1
         key = hashlib.sha256(f"{self.agent_id}:{seq}".encode()).hexdigest()[:32]
         action = Action(seq=seq, tool=tool, class_=class_, key=key, status="started", args=args or "",
                         call_id=call_id or "")
         self.client.actions[seq] = action
+        self.seen = self.client.position()
         return action
 
     def end_action(self, seq, status, result=None, error=None, resolution=None):

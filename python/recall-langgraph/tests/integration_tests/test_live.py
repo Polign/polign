@@ -252,3 +252,57 @@ def test_an_open_call_under_the_same_lease_is_not_repeated(data):
             # A new call is not held up by the open one.
             assert send.invoke({"type": "tool_call", "name": "send_email", "args": args, "id": "call_2"}).content == "sent"
     assert sent == ["Your car is ready"]
+
+
+def test_a_process_restored_from_a_snapshot_catches_up(data):
+    # The process is put back where a snapshot was taken, with the records
+    # holding what it did afterwards: an email sent and a reply.
+    from langchain_core.tools import tool
+
+    sent = []
+
+    @tool
+    def send_email(subject: str) -> str:
+        """Send an email."""
+        sent.append(subject)
+        return "sent"
+
+    args = {"subject": "Your car is ready"}
+    with connect(data, new_collection("lg")) as client:
+        with RecallResume("snap-" + uuid.uuid4().hex[:6], client=client) as resume:
+            [send] = resume.durable([send_email], {"send_email": "external"})
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                graph = lambda model: create_react_agent(model, [send], pre_model_hook=resume.pre_model_hook,
+                                                         post_model_hook=resume.post_model_hook)
+            graph(ScriptedChatModel(["On it."])).invoke({"messages": [("user", "Tell Maria her car is ready.")]})
+
+            snapshot = resume.agent.position
+            done = send.invoke({"type": "tool_call", "name": "send_email", "args": args, "id": "call_lost"})
+            assert done.content == "sent"
+            resume.agent.record_turn("assistant", "Maria has her email.", message_id="lost-reply")
+            resume.agent._position = snapshot  # restored
+
+            # The model's next turn starts from what happened meanwhile.
+            model = ScriptedChatModel([("send_email", args), "She already has it."])
+            result = graph(model).invoke({"messages": [("user", "Did Maria get her email?")]})
+            first = "\n".join(str(m.content) for m in model.inputs[0])
+            assert "Maria has her email." in first and "send_email" in first
+            assert len(resume.caught_up) == 1
+            # It asked for the email again anyway, under a new call id, having
+            # been briefed: that is its decision, and it runs.
+            assert sent == ["Your car is ready", "Your car is ready"]
+            assert result["messages"][-1].content == "She already has it."
+
+            # Restored again, and this time the first write is a tool call the
+            # model chose before it could know: it is not run.
+            snapshot = resume.agent.position
+            resume.agent.record_turn("assistant", "Told her twice now.", message_id="lost-reply-2")
+            resume.agent._position = snapshot
+            held = send.invoke({"type": "tool_call", "name": "send_email", "args": args, "id": "call_new"})
+            assert held.status == "error" and "was not run" in held.content and "Told her twice now." in held.content
+            assert len(sent) == 2 and len(resume.caught_up) == 2
+            assert resume.open_actions() == []
+            # The write after catching up is accepted.
+            resume.record([])
+            resume.agent.record_turn("assistant", "Carrying on.")

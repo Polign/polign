@@ -412,3 +412,106 @@ def test_an_open_idempotent_call_run_again_keeps_its_key(client, shop):
         save = resume.durable(shop.tools(), CLASSES)[1]
         assert save.invoke(tool_call("save_invoice", args, "call_9")).content == "saved inv-9"
     assert list(shop.invoices) == [begun.key]
+
+
+# A process restored from an earlier snapshot: the records are ahead of it.
+
+def restore(resume, lost):
+    """Take a snapshot of the agent, let ``lost`` write what the process does
+    after it, then put the process back where the snapshot was."""
+    snapshot = resume.agent.seen
+    lost(resume.agent)
+    resume.agent.seen = snapshot
+
+
+def sent_meanwhile(agent):
+    action = agent.begin_action("send_email", "external", EMAIL, call_id="lost-call")
+    agent.record_turn("tool", "sent", "send_email", message_id="tool-call:lost-call")
+    agent.end_action(action.seq, "done", result="sent")
+    agent.record_turn("assistant", "Maria has her email.", message_id="lost-reply")
+
+
+def test_a_restored_process_catches_up_and_briefs_the_model(client, shop):
+    with RecallResume("s", client=client) as resume:
+        agent(ScriptedChatModel(["On it."]), resume, shop).invoke({"messages": [("user", "Tell Maria.")]})
+        restore(resume, sent_meanwhile)
+
+        model = ScriptedChatModel(["She already has it."])
+        agent(model, resume, shop).invoke({"messages": [("user", "Did Maria get her email?")]})
+
+        assert client.catch_ups == 1 and len(resume.caught_up) == 1
+        seen = seen_text(model.inputs[0])
+        assert "restored from an earlier point" in seen and "Maria has her email." in seen
+        assert "send_email" in seen and "is done: sent" in seen
+        # The write that found the rollback was made again, after the lost turns.
+        assert [t.content for t in client.turns][-2:] == ["Did Maria get her email?", "She already has it."]
+        assert shop.sent == []
+
+
+def test_a_call_chosen_before_catching_up_is_not_run(client, shop):
+    with RecallResume("s", client=client) as resume:
+        [send] = [t for t in resume.durable(shop.tools(), CLASSES) if t.name == "send_email"]
+        resume.with_briefing([])  # this graph briefs its model
+        restore(resume, sent_meanwhile)
+
+        call = {"type": "tool_call", "name": "send_email", "args": EMAIL, "id": "new-call"}
+        answer = send.invoke(call)
+        assert answer.status == "error" and answer.tool_call_id == "new-call"
+        assert "send_email was not run" in answer.content and "is done: sent" in answer.content
+        # Nothing was begun for it, and the other calls of the same model turn
+        # are held back too.
+        assert shop.sent == [] and len(client.actions) == 1
+        assert send.invoke({**call, "id": "sibling"}).status == "error"
+        assert shop.sent == [] and client.catch_ups == 1
+
+        # Once the model has been briefed, what it asks for runs.
+        assert "is done: sent" in resume.with_briefing([])[0].content
+        assert send.invoke({**call, "id": "after-briefing"}).content == "sent"
+        assert shop.sent == [EMAIL["subject"]]
+
+
+def test_without_a_briefing_only_the_refused_call_is_held_back(client, shop):
+    with RecallResume("s", client=client) as resume:
+        [send] = [t for t in resume.durable(shop.tools(), CLASSES) if t.name == "send_email"]
+        restore(resume, sent_meanwhile)
+        call = {"type": "tool_call", "name": "send_email", "args": EMAIL, "id": "new-call"}
+        assert "was not run" in send.invoke(call).content and shop.sent == []
+        # Nothing here ever briefs the model, so the next call is not held.
+        assert send.invoke({**call, "id": "next"}).content == "sent"
+
+
+def test_a_call_the_lost_run_finished_is_still_answered_from_its_record(client, shop):
+    with RecallResume("s", client=client) as resume:
+        [send] = [t for t in resume.durable(shop.tools(), CLASSES) if t.name == "send_email"]
+        restore(resume, sent_meanwhile)
+        answer = send.invoke({"type": "tool_call", "name": "send_email", "args": EMAIL, "id": "lost-call"})
+        assert answer.content == "sent" and shop.sent == [] and client.catch_ups == 0
+
+
+def test_a_note_written_before_catching_up_is_not_saved(client, shop):
+    with RecallResume("s", client=client) as resume:
+        tools = {t.name: t for t in recall_tools(resume)}
+        tools["update_working_state"].invoke({"goal": "tell Maria"})
+        restore(resume, sent_meanwhile)
+        out = tools["milestone"].invoke({"name": "about to email Maria"})
+        assert "Not saved" in out and "is done: sent" in out
+        assert client.state.last_milestone == "" and client.catch_ups == 1
+        # Read, then written again: saved.
+        tools["milestone"].invoke({"name": "Maria emailed"})
+        assert client.state.last_milestone == "Maria emailed"
+
+
+def test_writes_refused_for_one_rollback_catch_up_once(client, shop):
+    from polign_recall import RolledBack
+
+    with RecallResume("s", client=client) as resume:
+        resume.agent.record_turn("user", "Tell Maria.")
+        restore(resume, sent_meanwhile)
+        refused = []
+        for _ in range(2):  # two threads, both refused from the same position
+            try:
+                resume.agent._new_record()
+            except RolledBack as exc:
+                refused.append(exc)
+        first, second = resume.rolled_back(refused[0]), resume.rolled_back(refused[1])
+        assert first == second and client.catch_ups == 1 and len(resume.caught_up) == 1

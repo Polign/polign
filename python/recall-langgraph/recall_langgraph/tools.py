@@ -7,7 +7,7 @@ from collections.abc import Callable
 from typing import Any, Literal, TypeVar
 
 from langchain_core.tools import BaseTool, StructuredTool, ToolException
-from polign_recall import RecallError
+from polign_recall import RecallError, RolledBack
 
 from .resume import RecallResume
 
@@ -16,9 +16,19 @@ T = TypeVar("T")
 PointerType = Literal["git_ref", "object", "env", "external", "process"]
 
 
-def _call(fn: Callable[[], T]) -> T:
+NOT_SAVED_ROLLED_BACK = (
+    "Not saved. This process was restored from an earlier point, and you wrote this before reading what had "
+    "already happened. Read it, then save again if it is still right.\n\n{caught_up}"
+)
+
+
+def _call(fn: Callable[[], T], resume: RecallResume | None = None) -> T:
     try:
         return fn()
+    except RolledBack as exc:
+        if resume is None:
+            raise ToolException(str(exc)) from exc
+        raise ToolException(NOT_SAVED_ROLLED_BACK.format(caught_up=resume.rolled_back(exc))) from exc
     except RecallError as exc:
         # The model sees this text as the tool's result and can react to it.
         raise ToolException(str(exc)) from exc
@@ -66,7 +76,7 @@ def recall_tools(resume: RecallResume) -> list[BaseTool]:
             "goal": goal, "plan": plan, "progress": progress, "focus": focus,
             "decisions": decisions, "open_questions": open_questions, "notes": notes,
         }
-        state = _call(lambda: resume.update_working_state(**{k: v for k, v in given.items() if v is not None}))
+        state = _call(lambda: resume.update_working_state(**{k: v for k, v in given.items() if v is not None}), resume)
         return f"Working state saved (version {state.version})."
 
     def milestone(name: str, progress: str | None = None) -> str:
@@ -80,7 +90,7 @@ def recall_tools(resume: RecallResume) -> list[BaseTool]:
             name: The milestone reached.
             progress: What is now done.
         """
-        _call(lambda: resume.milestone(name, progress))
+        _call(lambda: resume.milestone(name, progress), resume)
         return f"Milestone recorded: {name}."
 
     def fetch_output(ref: str) -> str:

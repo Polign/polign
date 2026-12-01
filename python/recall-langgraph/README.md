@@ -200,6 +200,32 @@ model is told to check, and the call stays in `open_actions()`. A pure or
 idempotent call that is still open runs again, with the same key. This needs
 polign-recall 0.26.0 or later.
 
+## A process restored from a snapshot
+
+Some runtimes pause a process and later restore it from a snapshot, which can
+be older than its last record. The records then hold things the restored
+process does not remember: turns it wrote, emails it sent. Recall refuses the
+first write such a process makes, and `RecallResume` handles the refusal
+(`polign_recall.RolledBack`) so the graph keeps running:
+
+- The agent catches up, and the briefing gains what happened meanwhile:
+  the turns written and the tool calls made, with their results. The model
+  reads it on its next call, and `resume.caught_up` lists it.
+- A message being recorded is recorded again after catching up.
+- A durable tool call under a new call id is not run. The model asked for it
+  before it could read what had already happened, so the call comes back as
+  an error that carries that text, and the model decides again. The other
+  tool calls of the same model turn are held back the same way, until the
+  model has been briefed.
+- `update_working_state` and `milestone` from the model are not saved; the
+  model is told why and writes them again if they are still right.
+
+A call the lost run already finished is still answered from its record, as
+in [Tool calls that touch the world](#tool-calls-that-touch-the-world).
+Nothing here needs code in your graph. If you write to `resume.agent`
+directly, catch `RolledBack` yourself and call `resume.rolled_back(exc)`, or
+wrap the write in `resume.write(...)`, which catches up and makes it again.
+
 ## The tools
 
 | Tool | What the model uses it for |

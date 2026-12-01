@@ -23,9 +23,13 @@ from langchain_core.runnables import RunnableLambda
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langchain_core.tools import BaseTool
 from polign_recall import (Action, ActionEnd, Client, Output, Pointer, ReconcileReport, ResumeContext, ResumedAgent,
-                           WorkingState)
+                           RolledBack, WorkingState)
 
 from .durable import KEY_ARG, DurableTool, Resolver, takes_key, tool_turn_id, wrap
+
+#: What the briefing says after a rollback the records show nothing for.
+CAUGHT_UP_NOTHING = ("This process was restored from an earlier point. Its records are ahead of it, "
+                     "but nothing new was found in them.")
 
 #: The id of the briefing message ``briefing_node`` adds to the state. The
 #: recorder skips it, so the briefing never becomes a turn of its own.
@@ -59,6 +63,12 @@ class RecallResume:
     recorded as an action before it runs and closed when it returns, and the
     first briefing after a crash comes only once the calls it interrupted are
     settled. ``resolver`` checks the external ones (see ``durable``).
+
+    A process restored from an earlier snapshot finds its records ahead of
+    it. The first write that says so (``polign_recall.RolledBack``) is caught
+    here: the agent catches up, the briefing gains what happened meanwhile,
+    and the write is made again. Tool calls the model chose before it could
+    read that are not run; see ``durable`` and ``caught_up``.
 
     ``client`` is a ``polign_recall.Client`` opened with ``agent=True``. When
     it is left out, one is opened with ``backend``, ``backend_url`` and
@@ -117,6 +127,12 @@ class RecallResume:
         self._resolver = resolver
         self._settle_lock = threading.Lock()
         self._settled: ReconcileReport | None = None
+        # What catching up after a rollback returned, oldest first, and
+        # whether the model has been given the newest of it yet.
+        self._catch_up_lock = threading.Lock()
+        self._caught_up: list[str] = []
+        self._catch_up_unread = False
+        self._briefing_given = False
 
     # Lifecycle.
 
@@ -193,7 +209,52 @@ class RecallResume:
         the actions a crash left open first, so the model is never briefed
         on a call that could have been settled without it."""
         self.settle()
-        return self.context.briefing
+        with self._catch_up_lock:
+            return "\n\n".join([self.context.briefing, *self._caught_up])
+
+    # Rollbacks.
+
+    @property
+    def caught_up(self) -> list[str]:
+        """What the agent read each time it caught up after finding its
+        records ahead of it, oldest first. Empty for a process that was never
+        rolled back. The briefing carries the same text."""
+        with self._catch_up_lock:
+            return list(self._caught_up)
+
+    def rolled_back(self, exc: RolledBack) -> str:
+        """Catch up after a write was refused because the records are ahead
+        of this process, and return what happened meanwhile as text for the
+        model. Writes made through this class call it themselves. Several
+        writes refused for the same rollback catch up once."""
+        with self._catch_up_lock:
+            agent = self.agent
+            # Another thread's refused write may have caught up already: the
+            # agent is then no longer where this write was made from.
+            if exc.at is None or agent.position == exc.at or not self._caught_up:
+                report = agent.catch_up(self._resume_options.get("token_budget"))
+                self._caught_up.append(report.briefing or CAUGHT_UP_NOTHING)
+                # Only a graph that briefs its model has a point at which the
+                # model reads this; without one, holding tool calls back until
+                # then would hold them forever.
+                self._catch_up_unread = self._briefing_given
+            return self._caught_up[-1]
+
+    def unread_catch_up(self) -> str | None:
+        """What the agent caught up on that the model has not been briefed
+        on yet, or None. Durable tools do not run while there is some: the
+        model chose those calls without knowing what had already happened."""
+        with self._catch_up_lock:
+            return self._caught_up[-1] if self._catch_up_unread else None
+
+    def write(self, fn: Any) -> Any:
+        """Run a write to the agent's records. If the records turn out to be
+        ahead of this process, catch up and make the write again."""
+        try:
+            return fn()
+        except RolledBack as exc:
+            self.rolled_back(exc)
+            return fn()
 
     # Actions.
 
@@ -291,22 +352,27 @@ class RecallResume:
         id, so the ToolMessage the graph adds afterwards is not recorded
         again. Durable tools call it before closing their action."""
         with self._record_lock:
-            self.agent.record_turn("tool", content, name, message_id=tool_turn_id(call_id))
+            self.write(lambda: self.agent.record_turn("tool", content, name, message_id=tool_turn_id(call_id)))
             self._tool_turns.add(call_id)
 
     # The briefing.
 
     def briefing_message(self) -> SystemMessage:
-        return SystemMessage(content=self.briefing, id=BRIEFING_ID)
+        """The briefing as the message the model starts from. Building it
+        counts as briefing the model on anything the agent caught up on."""
+        message = SystemMessage(content=self.briefing, id=BRIEFING_ID)
+        with self._catch_up_lock:
+            self._briefing_given = True
+            self._catch_up_unread = False
+        return message
 
     def with_briefing(self, messages: Sequence[BaseMessage]) -> list[BaseMessage]:
         """``messages`` with the briefing in front, for the model's input. It
         does not change the graph state. A briefing already there is not
-        added twice."""
-        messages = list(messages)
-        if any(m.id == BRIEFING_ID for m in messages):
-            return messages
-        return [self.briefing_message(), *messages]
+        added twice; it is brought up to date if the agent caught up since."""
+        briefing = self.briefing_message()
+        rest = [m for m in messages if m.id != BRIEFING_ID]
+        return [briefing, *rest]
 
     def _pre(self, state: Any) -> dict[str, Any]:
         messages = _messages(state)
@@ -325,8 +391,12 @@ class RecallResume:
 
     def _briefing_update(self, state: Any) -> dict[str, Any]:
         messages = _messages(state)
-        if any(m.id == BRIEFING_ID for m in messages):
-            return {}
+        current = next((m for m in messages if m.id == BRIEFING_ID), None)
+        if current is not None:
+            # The same id replaces the message in place, which is how a
+            # briefing already in the state learns what the agent caught up on.
+            briefing = self.briefing_message()
+            return {} if current.content == briefing.content else {"messages": [briefing]}
         # add_messages appends, so putting the briefing first means rewriting
         # the list, the way LangGraph documents for a pre-model hook.
         return {"messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES), self.briefing_message(), *messages]}
@@ -386,8 +456,9 @@ class RecallResume:
                 if turn is not None:
                     role, content, name = turn
                     brief = _brief(message)
-                    self.agent.record_turn(role, content, name, message_id=message.id or None,
-                                           brief=brief if brief and brief != content else None)
+                    self.write(lambda: self.agent.record_turn(
+                        role, content, name, message_id=message.id or None,
+                        brief=brief if brief and brief != content else None))
                     count += 1
                 self._recorded.add(key)
         return count
@@ -416,6 +487,10 @@ class RecallResume:
         return await asyncio.to_thread(self.record, messages)
 
     # What the model tools call.
+
+    # These two raise RolledBack as it is: the note was written without
+    # knowing what the records hold, so the model should read that and write
+    # it again. recall_tools hands the model the text.
 
     def update_working_state(self, **fields: Any) -> WorkingState:
         return self.agent.update_working_state(**fields)
