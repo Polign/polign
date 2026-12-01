@@ -197,8 +197,10 @@ call that is still open may already have happened, so it goes to `resolver`
 first: done is answered without running the tool, and failed runs as a new
 attempt. With no resolver, or when it cannot tell, the tool does not run, the
 model is told to check, and the call stays in `open_actions()`. A pure or
-idempotent call that is still open runs again, with the same key. This needs
-polign-recall 0.26.0 or later.
+idempotent call that is still open runs again, with the same key.
+
+The tool calls of one model turn run in parallel, and each is recorded as it
+begins and ends. This needs polign-recall 0.27.0 or later.
 
 ## A process restored from a snapshot
 

@@ -306,3 +306,38 @@ def test_a_process_restored_from_a_snapshot_catches_up(data):
             # The write after catching up is accepted.
             resume.record([])
             resume.agent.record_turn("assistant", "Carrying on.")
+
+
+def test_parallel_tool_calls_in_one_step_all_run(data):
+    # LangGraph runs the tool calls of one model turn in parallel. Each is a
+    # write from the same position; polign-recall before 0.27.0 had all but
+    # the first refused as if the process had been rolled back.
+    from langchain_core.messages import AIMessage
+    from langchain_core.tools import tool
+    from langgraph.graph import END, START, MessagesState, StateGraph
+    from langgraph.prebuilt import ToolNode
+
+    sent = []
+
+    @tool
+    def send_email(to: str) -> str:
+        """Send an email."""
+        sent.append(to)
+        time.sleep(0.02)
+        return "sent"
+
+    with connect(data, new_collection("lg")) as client:
+        for run in range(5):
+            with RecallResume(f"parallel-{run}-" + uuid.uuid4().hex[:6], client=client) as resume:
+                builder = StateGraph(MessagesState)
+                builder.add_node("tools", ToolNode(resume.durable([send_email], {"send_email": "external"}),
+                                                   handle_tool_errors=False))
+                builder.add_edge(START, "tools")
+                builder.add_edge("tools", END)
+                calls = [{"name": "send_email", "args": {"to": f"{run}-{k}"}, "id": f"call-{run}-{k}", "type": "tool_call"}
+                         for k in range(3)]
+                result = builder.compile().invoke({"messages": [AIMessage("", tool_calls=calls)]})
+                answers = [m for m in result["messages"] if m.type == "tool"]
+                assert [m.content for m in answers] == ["sent"] * 3
+                assert resume.caught_up == [] and resume.open_actions() == []
+    assert sorted(sent) == sorted(f"{run}-{k}" for run in range(5) for k in range(3))
