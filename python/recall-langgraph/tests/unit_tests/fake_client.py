@@ -93,9 +93,12 @@ class FakeAgent:
         return SinceReport(from_=seen, position=records, briefing=briefing)
 
     def record_turn(self, role, content, name=None, message_id=None, brief=None):
-        # As Recall does: a message id already recorded answers with that turn.
+        # As Recall does: a message id already recorded answers with that
+        # turn, unless it was a different message.
         for turn in self.client.turns:
             if message_id and turn.message_id == message_id:
+                if (turn.role, turn.name, turn.content) != (role, name or "", content):
+                    raise RecallError("recall: message id used for something else", code="id_conflict")
                 return turn
         self._new_record()
         turn = Turn(seq=len(self.client.turns) + 1, role=role, content=content, name=name or "",
@@ -136,12 +139,15 @@ class FakeAgent:
         return pointer
 
     def begin_action(self, tool, class_, args=None, call_id=None):
-        # As Recall does: a call id already begun answers with that action.
-        for action in self.client.actions.values():
-            if call_id and action.call_id == call_id:
-                return action
         if args is not None and not isinstance(args, str):
             args = json.dumps(args, sort_keys=True, default=str)
+        # As Recall does: a call id already begun answers with that action,
+        # unless it was a different call.
+        for action in self.client.actions.values():
+            if call_id and action.call_id == call_id:
+                if (action.tool, action.class_, action.args) != (tool, class_, args or ""):
+                    raise RecallError("recall: call id used for something else", code="id_conflict")
+                return action
         self._new_record()
         seq = len(self.client.actions) + 1
         key = hashlib.sha256(f"{self.agent_id}:{seq}".encode()).hexdigest()[:32]

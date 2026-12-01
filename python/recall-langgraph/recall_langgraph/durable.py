@@ -12,7 +12,7 @@ from langchain_core.messages import ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool
 from langgraph.errors import GraphBubbleUp
-from polign_recall import Action, ActionEnd, RolledBack
+from polign_recall import Action, ActionEnd, RecallError, RolledBack
 
 if TYPE_CHECKING:
     from .resume import RecallResume
@@ -50,16 +50,30 @@ NOT_RUN_ROLLED_BACK = (
     "before reading what had already happened. Read it, then decide whether {tool} is still needed.\n\n{caught_up}"
 )
 
+#: What the model is told when its call's id is already another call's.
+NOT_RUN_ID_CONFLICT = (
+    "{tool} was not run: its tool call id was already used by a different call to a tool. "
+    "Call {tool} again if it is still needed."
+)
+
 Resolver = Callable[[Action], "ActionEnd | None"]
 
 
 class _HeldBack(Exception):
-    """A call not begun: the model has to read what it caught up on first."""
+    """A call not begun: the model has to read why first."""
 
-    def __init__(self, caught_up: str, call_id: str | None):
-        super().__init__(caught_up)
-        self.caught_up = caught_up
+    def __init__(self, text: str, call_id: str | None):
+        super().__init__(text)
+        self.text = text
         self.call_id = call_id
+
+
+def _is_json(value: Any) -> bool:
+    try:
+        json.dumps(value)
+    except (TypeError, ValueError):
+        return False
+    return True
 
 
 def tool_turn_id(call_id: str) -> str:
@@ -154,13 +168,26 @@ class DurableTool(BaseTool):
         args = dict(input.get("args") or {}) if is_call else (dict(input) if isinstance(input, Mapping) else {"input": input})
         shown = {k: v for k, v in args.items() if k != KEY_ARG}
         call_id = (input.get("id") or None) if is_call else None
+        if call_id:
+            # A model's arguments are JSON. The rest is what LangGraph injects
+            # (a store, a runtime), whose text can differ in each process. A
+            # replay must record the same arguments, or Recall takes it for
+            # another call with a used id.
+            shown = {k: v for k, v in shown.items() if _is_json(v)}
         unread = self.resume.unread_catch_up()
         if unread is not None:
-            raise _HeldBack(unread, call_id)
+            raise _HeldBack(NOT_RUN_ROLLED_BACK.format(tool=self.name, caught_up=unread), call_id)
         try:
             return self._begin_action(input, is_call, args, shown, call_id)
         except RolledBack as exc:
-            raise _HeldBack(self.resume.rolled_back(exc), call_id) from None
+            caught_up = self.resume.rolled_back(exc)
+            raise _HeldBack(NOT_RUN_ROLLED_BACK.format(tool=self.name, caught_up=caught_up), call_id) from None
+        except RecallError as exc:
+            if exc.code != "id_conflict":
+                raise
+            # Not begun under another id: if this is a replay whose arguments
+            # changed, the call may already have happened.
+            raise _HeldBack(NOT_RUN_ID_CONFLICT.format(tool=self.name), call_id) from None
 
     def _begin_action(self, input: Any, is_call: bool, args: dict[str, Any], shown: dict[str, Any],
                       call_id: str | None) -> tuple[Action, str | None, Any, bool]:
@@ -184,10 +211,9 @@ class DurableTool(BaseTool):
         return action, call_id, input, run
 
     def _held_back(self, held: _HeldBack) -> Any:
-        text = NOT_RUN_ROLLED_BACK.format(tool=self.name, caught_up=held.caught_up)
         if held.call_id:
-            return ToolMessage(content=text, name=self.name, tool_call_id=held.call_id, status="error")
-        return text
+            return ToolMessage(content=held.text, name=self.name, tool_call_id=held.call_id, status="error")
+        return held.text
 
     def _recorded(self, action: Action, call_id: str | None) -> Any:
         """The answer of a call that is not run again, from its record."""

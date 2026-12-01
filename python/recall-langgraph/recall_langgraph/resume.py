@@ -23,7 +23,7 @@ from langchain_core.runnables import RunnableLambda
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langchain_core.tools import BaseTool
 from polign_recall import (Action, ActionEnd, Client, Output, Pointer, ReconcileReport, ResumeContext, ResumedAgent,
-                           RolledBack, WorkingState)
+                           RecallError, RolledBack, WorkingState)
 
 from .durable import KEY_ARG, DurableTool, Resolver, takes_key, tool_turn_id, wrap
 
@@ -352,8 +352,22 @@ class RecallResume:
         id, so the ToolMessage the graph adds afterwards is not recorded
         again. Durable tools call it before closing their action."""
         with self._record_lock:
-            self.write(lambda: self.agent.record_turn("tool", content, name, message_id=tool_turn_id(call_id)))
+            self._record_turn("tool", content, name, tool_turn_id(call_id))
             self._tool_turns.add(call_id)
+
+    def _record_turn(self, role: str, content: str, name: str | None, message_id: str | None,
+                     brief: str | None = None) -> None:
+        """Record a turn. An id can come back with other content: a message
+        the graph replaced, or a tool run again after a crash that answered
+        differently. That is recorded too, under an id that covers the
+        content, so making the same write again still adds nothing."""
+        try:
+            self.write(lambda: self.agent.record_turn(role, content, name, message_id=message_id, brief=brief))
+        except RecallError as exc:
+            if exc.code != "id_conflict":
+                raise
+            changed = "changed:" + hashlib.sha256(json.dumps([message_id, role, name, content]).encode()).hexdigest()
+            self.write(lambda: self.agent.record_turn(role, content, name, message_id=changed, brief=brief))
 
     # The briefing.
 
@@ -456,9 +470,8 @@ class RecallResume:
                 if turn is not None:
                     role, content, name = turn
                     brief = _brief(message)
-                    self.write(lambda: self.agent.record_turn(
-                        role, content, name, message_id=message.id or None,
-                        brief=brief if brief and brief != content else None))
+                    self._record_turn(role, content, name, message.id or None,
+                                      brief=brief if brief and brief != content else None)
                     count += 1
                 self._recorded.add(key)
         return count

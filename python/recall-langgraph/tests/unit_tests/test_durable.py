@@ -515,3 +515,52 @@ def test_writes_refused_for_one_rollback_catch_up_once(client, shop):
                 refused.append(exc)
         first, second = resume.rolled_back(refused[0]), resume.rolled_back(refused[1])
         assert first == second and client.catch_ups == 1 and len(resume.caught_up) == 1
+
+
+def test_a_used_call_id_does_not_run_or_answer_for_another_call(client):
+    shop = Shop()
+    resume = RecallResume("ids", client=client)
+    resume.open()
+    tools = {t.name: t for t in resume.durable(shop.tools(), classes=CLASSES)}
+
+    def call(name, args):
+        return tools[name].invoke({"type": "tool_call", "id": "call_0", "name": name, "args": args})
+
+    assert call("lookup_order", {"order": "7"}).content == "order 7: brake pads, ready"
+    for _ in range(2):
+        answer = call("send_email", {"to": "maria", "subject": "Ready"})
+        assert answer.status == "error"
+        assert "send_email was not run" in answer.content
+    assert shop.sent == []
+    # The same call again is still answered from its record.
+    assert call("lookup_order", {"order": "7"}).content == "order 7: brake pads, ready"
+    assert shop.lookups == 1
+
+
+def test_a_replay_is_known_though_an_injected_object_prints_differently(client):
+    sent = []
+
+    @tool
+    def notify(to: str, store: Annotated[object, InjectedToolArg] = None) -> str:
+        """Notify someone."""
+        sent.append(to)
+        return "sent"
+
+    resume = RecallResume("injected", client=client)
+    resume.open()
+    [durable] = resume.durable([notify], classes={"notify": "external"})
+    stores = [object(), object()]  # kept, so that their addresses differ
+    for store in stores:
+        out = durable.invoke({"type": "tool_call", "id": "call-1", "name": "notify", "args": {"to": "maria", "store": store}})
+        assert out.content == "sent"
+    assert sent == ["maria"]
+    assert len(client.actions) == 1
+
+
+def test_changed_content_under_a_used_message_id_is_recorded_once(client):
+    resume = RecallResume("changed", client=client)
+    resume.open()
+    # An idempotent tool run again after a crash may answer differently.
+    for text in ("saved", "already saved", "already saved", "saved"):
+        resume.record_tool_result("call-1", "save_invoice", text)
+    assert [t.content for t in client.turns] == ["saved", "already saved"]

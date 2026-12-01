@@ -123,13 +123,35 @@ class Records:
     def read(self, agent_id: str, fn: Callable[[ResumedAgent], T]) -> T:
         """Run ``fn`` on the agent without its lease."""
         with self._agent_lock(agent_id):
-            return fn(self._agent(agent_id))
+            try:
+                return fn(self._agent(agent_id))
+            except RecallError as exc:
+                if not self._let_go(agent_id, exc):
+                    raise
+                return fn(self._agent(agent_id))
+
+    def _let_go(self, agent_id: str, exc: RecallError) -> bool:
+        """Whether a call failed because the server let the agent go (it
+        restarted, or the agent was idle), after forgetting it here, so that
+        the next use resumes it."""
+        if exc.code != "not_resumed":
+            return False
+        with self._lock:
+            self._agents.pop(agent_id, None)
+        return True
 
     def write(self, agent_id: str, fn: Callable[[ResumedAgent], T]) -> T:
         """Run ``fn`` with the agent's lease held, then hand the lease back."""
         with self._agent_lock(agent_id):
             agent = self._agent(agent_id)
-            self._acquire(agent)
+            try:
+                self._acquire(agent)
+            except RecallError as exc:
+                # Nothing of fn has run, so it is safe to start over.
+                if not self._let_go(agent_id, exc):
+                    raise
+                agent = self._agent(agent_id)
+                self._acquire(agent)
             try:
                 return fn(agent)
             finally:
@@ -151,7 +173,8 @@ def fetch(agent: ResumedAgent, ref: str) -> str | None:
     try:
         return agent.fetch_output(ref).content
     except RecallError as exc:
-        if "has no output" in str(exc):
+        # recall 0.28 sends the code; an earlier one only the message.
+        if exc.code == "not_found" or "has no output" in str(exc):
             return None
         raise
 

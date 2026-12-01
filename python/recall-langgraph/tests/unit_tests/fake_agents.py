@@ -56,7 +56,8 @@ class FakeAgent:
 
     def _open(self) -> None:
         if self.closed or self.client.session.get(self.agent_id) is not self:
-            raise RecallError(f'agent "{self.agent_id}" is not resumed in this session; call agent_resume first')
+            raise RecallError(f'agent "{self.agent_id}" is not resumed in this session; call agent_resume first',
+                              code="not_resumed")
 
     def _writable(self) -> None:
         self._open()
@@ -92,6 +93,11 @@ class FakeAgent:
     def record_turn(self, role, content, name=None, message_id=None, brief=None):
         self._writable()
         turns = self.client.turns.setdefault(self.agent_id, [])
+        for turn in turns:
+            if message_id and turn.message_id == message_id:
+                if (turn.role, turn.name, turn.content) != (role, name or "", content):
+                    raise RecallError("recall: message id used for something else", code="id_conflict")
+                return turn
         turn = Turn(seq=len(turns) + 1, role=role, content=content, name=name or "",
                     message_id=message_id or "", brief=brief or "")
         turns.append(turn)

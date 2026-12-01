@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 from collections.abc import Mapping, Sequence
@@ -142,7 +143,11 @@ class RecallSession:
         if turn is None:
             return
         role, content, name = turn
-        agent.record_turn(role, content, name, message_id=f"{self.session_id}:{seq}")
+        # The turn is recorded before the items are stored. A crash between
+        # the two leaves seq to the next item, so the id covers the content
+        # too: the same item is not recorded twice, and another one is.
+        digest = hashlib.sha256(json.dumps([role, name, content]).encode()).hexdigest()[:16]
+        agent.record_turn(role, content, name, message_id=f"{self.session_id[:48]}:{seq}:{digest}")
 
 
 def _turn(item: Any) -> tuple[str, str, str | None] | None:
