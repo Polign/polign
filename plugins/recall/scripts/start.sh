@@ -1,7 +1,14 @@
 #!/bin/sh
 # Keep user configuration outside Claude's replaceable plugin cache.
 set -eu
-recall_home=${POLIGN_RECALL_HOME:-"$HOME/.config/polign/recall"}
+# A launcher saved in RECALL_HOME comes first. Without one, the older places
+# are still checked, so setting RECALL_HOME for something else does not move
+# the plugin to another database.
+if [ -n "${RECALL_HOME:-}" ] && [ -e "$RECALL_HOME/launch" ]; then
+  recall_home=$RECALL_HOME
+else
+  recall_home=${POLIGN_RECALL_HOME:-"$HOME/.config/polign/recall"}
+fi
 if [ -x "$recall_home/launch" ]; then
   exec "$recall_home/launch"
 fi

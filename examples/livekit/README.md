@@ -34,17 +34,17 @@ participant, so use `dev` with a real token to see memory carry across calls.
 
 `Dockerfile` builds a worker image with nothing but `pip install`. A
 container's disk does not survive a redeploy, so a deployed worker should
-store into a polign_db server instead of `./recall-data`: set `POLIGN_URL` and
-`POLIGN_API_KEY` on the container and the agent uses that server.
+store into a polign_db server instead of `./recall-data`: set `RECALL_BACKEND_URL` and
+`RECALL_BACKEND_KEY` on the container and the agent uses that server.
 [Get started](https://polign.com/developers.html) shows how to run one.
 LiveKit Cloud deploys from this Dockerfile as is.
 
 ## Use an S3-backed store
 
 The connection is `LiveKit worker → polign mcp → polign-server → S3`.
-`POLIGN_URL` is the server's HTTP(S) address. Configure the bucket on the
+`RECALL_BACKEND_URL` is the server's HTTP(S) address. Configure the bucket on the
 server; AWS credentials belong on that server, and `local_dir` is unused
-when the example's `POLIGN_URL` is set.
+when the example's `RECALL_BACKEND_URL` is set.
 
 On the machine hosting the memory server, install the binaries and create a
 private API-key file once (keep the same file across restarts):
@@ -83,9 +83,10 @@ The released binaries include S3 support; builds from source need `-tags cloud`.
 In the LiveKit worker's `.env`, set:
 
 ```dotenv
-POLIGN_URL=http://127.0.0.1:23000
-POLIGN_API_KEY=<contents of memory-api-key>
-POLIGN_COLLECTION=callers
+RECALL_BACKEND=polign
+RECALL_BACKEND_URL=http://127.0.0.1:23000
+RECALL_BACKEND_KEY=<contents of memory-api-key>
+RECALL_COLLECTION=callers
 POLIGN_READ_TIMEOUT=5
 ```
 
@@ -141,7 +142,7 @@ polign-server \
   -telemetry=false
 ```
 
-Keep the worker's `POLIGN_URL`, `POLIGN_API_KEY`, and `POLIGN_COLLECTION`
+Keep the worker's `RECALL_BACKEND_URL`, `RECALL_BACKEND_KEY`, and `RECALL_COLLECTION`
 configuration as above, and run the same `python verify_memory.py` check.
 After restarting the server, run the printed `--read-only` command.
 
@@ -158,7 +159,7 @@ Applications using `RecallMemory` directly should pass
 |---|---|---|
 | Server store URI | `s3://bucket/prefix` | `gcs://bucket/prefix` |
 | Server authentication | AWS credential chain / IAM role | Google ADC / service account |
-| Worker connection | `POLIGN_URL` and Polign API key | Same |
+| Worker connection | `RECALL_BACKEND_URL` and Polign API key | Same |
 | Local emulator | `AWS_ENDPOINT_URL_S3`, `AWS_S3_FORCE_PATH_STYLE=true` | `STORAGE_EMULATOR_HOST` |
 | Default persistence and cache settings | Remote-store preset | Same |
 
@@ -169,7 +170,7 @@ does not validate those modes, cloud IAM, or comparative performance.
 
 ## Your own predicates
 
-Copy the starter registry and edit it, then point `POLIGN_PREDICATES` at it:
+Copy the starter registry and edit it, then point `RECALL_PREDICATES` at it:
 
 ```bash
 python -c "import recall_livekit, shutil; shutil.copy(recall_livekit.VOICE_REGISTRY, 'callers.json')"

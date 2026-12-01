@@ -343,7 +343,8 @@ def main() -> None:
     server = os.environ.get("POLIGN_SERVER") or "polign-server"
     root = Path(tempfile.mkdtemp(prefix="kill-actions-"))
     proc, url = start_server(server, root / "data")
-    env = {**os.environ, "POLIGN_URL": url, "POLIGN_COLLECTION": "kill_actions"}
+    env = {**os.environ, "RECALL_BACKEND": "polign", "RECALL_BACKEND_URL": url,
+           "RECALL_COLLECTION": "kill_actions"}
     out = Path(args.out) / time.strftime("kill-actions-%Y%m%d-%H%M%S")
     out.mkdir(parents=True)
     if args.model and args.model not in PRICES:

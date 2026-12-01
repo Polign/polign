@@ -21,6 +21,18 @@ from livekit.plugins import cartesia, deepgram, openai, silero
 from recall_livekit import VOICE_REGISTRY, RecallAgent, RecallMemory
 
 load_dotenv()
+
+# recall 0.28 removed these names. Stop rather than fall back to the local
+# directory, where the memory kept on the server would look lost.
+for old, new in (
+    ("POLIGN_URL", "RECALL_BACKEND_URL"),
+    ("POLIGN_API_KEY", "RECALL_BACKEND_KEY"),
+    ("POLIGN_COLLECTION", "RECALL_COLLECTION"),
+    ("POLIGN_PREDICATES", "RECALL_PREDICATES"),
+):
+    if os.environ.get(old) and not os.environ.get(new):
+        raise SystemExit(f"{old} is no longer read; set {new} instead")
+
 logger = logging.getLogger("acme-support")
 
 INSTRUCTIONS = """You are the phone support line for Acme Home Internet.
@@ -34,13 +46,13 @@ server = AgentServer()
 
 
 def setup(proc: JobProcess) -> None:
-    """One Recall subprocess per worker process. With POLIGN_URL set it stores
-    into that server (POLIGN_API_KEY and POLIGN_COLLECTION are read too).
+    """One Recall subprocess per worker process. With RECALL_BACKEND_URL set it
+    stores there (RECALL_BACKEND_KEY and RECALL_COLLECTION are read too).
     Without it, the memory lives in ./recall-data and Recall runs the database
     itself, so there is nothing to start first."""
     proc.userdata["recall"] = RecallMemory.open(
-        local_dir=None if os.environ.get("POLIGN_URL") else "./recall-data",
-        predicates=os.environ.get("POLIGN_PREDICATES", VOICE_REGISTRY),
+        local_dir=None if os.environ.get("RECALL_BACKEND_URL") else "./recall-data",
+        predicates=os.environ.get("RECALL_PREDICATES", VOICE_REGISTRY),
     )
     proc.userdata["vad"] = silero.VAD.load()
 

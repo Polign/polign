@@ -98,15 +98,16 @@ Choose the integration that fits your application:
 | [Hermes Agent plugin](plugins/hermes) | Make Recall the memory provider of Hermes Agent: memories in front of each turn, extraction after it, and memory tools. |
 | MCP server | Give an MCP-compatible agent access to the memory tools. |
 
-With Polign v0.6.4+, an MCP host can launch:
+An MCP host can launch:
 
 ```sh
-polign mcp -memory-only -write -collection agent_memory
+recall mcp -write -collection agent_memory
 ```
 
-This connects to the local Polign server by default. Set `POLIGN_URL` and, when
-required, `POLIGN_API_KEY` to connect to a shared server. Default memory types
-and built-in word-overlap search let you start without an embedding service.
+This keeps memory in a local database Recall runs itself. To use a shared
+Polign server, set `RECALL_BACKEND=polign`, `RECALL_BACKEND_URL` and, when
+required, `RECALL_BACKEND_KEY`. Built-in word search lets you start without an
+embedding service.
 
 The [Claude Code plugin](plugins/recall) is one example of an MCP integration.
 

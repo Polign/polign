@@ -14,6 +14,17 @@ from live_test_audit import AuditedRecallVapi
 from recall_vapi import RecallMemory, RecallVapi
 from recall_vapi.fastapi import create_router
 
+# recall 0.28 removed these names. Stop rather than fall back to the local
+# directory, where the memory kept on the server would look lost.
+for old, new in (
+    ("POLIGN_URL", "RECALL_BACKEND_URL"),
+    ("POLIGN_API_KEY", "RECALL_BACKEND_KEY"),
+    ("POLIGN_COLLECTION", "RECALL_COLLECTION"),
+    ("POLIGN_PREDICATES", "RECALL_PREDICATES"),
+):
+    if os.environ.get(old) and not os.environ.get(new):
+        raise SystemExit(f"{old} is no longer read; set {new} instead")
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -33,15 +44,15 @@ async def lifespan(app: FastAPI):
         )
     data = Path(os.environ.get("RECALL_DATA_DIR", "./data"))
     data.mkdir(parents=True, exist_ok=True)
-    # Supplying POLIGN_URL uses the shared server. Otherwise keep a local database.
-    options = {} if os.environ.get("POLIGN_URL") else {"local_dir": data / "memory"}
+    # Supplying RECALL_BACKEND_URL uses that server. Otherwise keep a local database.
+    options = {} if os.environ.get("RECALL_BACKEND_URL") else {"local_dir": data / "memory"}
     memory = await asyncio.to_thread(
         RecallMemory.open,
         timeout=4,
         **options,
         **(
-            {"predicates": os.environ["POLIGN_PREDICATES"]}
-            if os.environ.get("POLIGN_PREDICATES")
+            {"predicates": os.environ["RECALL_PREDICATES"]}
+            if os.environ.get("RECALL_PREDICATES")
             else {}
         ),
     )

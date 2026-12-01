@@ -167,7 +167,7 @@ def worker(args: argparse.Namespace) -> None:
         return "PASS" if not bad else "FAIL: " + ", ".join(bad)
 
     # The orchestrator started one Recall server; every worker connects to it
-    # the way pods would share one, through POLIGN_URL and POLIGN_API_KEY.
+    # the way pods would share one, through RECALL_BACKEND_URL and _KEY.
     resume = RecallResume(args.agent, lease_ttl=5, token_budget=6000)
     deadline = time.monotonic() + 30
     while True:
@@ -264,8 +264,9 @@ def start_recall(directory: Path) -> None:
     polign = polign_bin()
     subprocess.run([polign, "recall", "setup", "-local", "-no-plugin", "-config-dir", str(directory)],
                    check=True, capture_output=True, env={k: v for k, v in os.environ.items() if not k.startswith("POLIGN_")})
-    os.environ["POLIGN_URL"] = json.loads((directory / "runtime.json").read_text())["url"]
-    os.environ["POLIGN_API_KEY"] = (directory / "local-key").read_text().strip()
+    os.environ["RECALL_BACKEND"] = "polign"
+    os.environ["RECALL_BACKEND_URL"] = json.loads((directory / "runtime.json").read_text())["url"]
+    os.environ["RECALL_BACKEND_KEY"] = (directory / "local-key").read_text().strip()
 
 
 def summarize(rows: list[dict]) -> dict:

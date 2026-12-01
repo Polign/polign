@@ -159,8 +159,8 @@ low-sensitivity preferences. For account-specific memory, replace
 authenticate Vapi, not the person on the phone.
 
 Retain the `data/` directory across restarts; it holds the memory store.
-To use an existing Polign server instead, set `POLIGN_URL`, `POLIGN_API_KEY`,
-and optionally `POLIGN_COLLECTION`. Recall is the only store: call bindings
+To use an existing Polign server instead, set `RECALL_BACKEND_URL`, `RECALL_BACKEND_KEY`,
+and optionally `RECALL_COLLECTION`. Recall is the only store: call bindings
 and the retry ledger are records in a `vapi_calls` collection on the same
 server, so several workers or hosts pointed at it share them.
 

@@ -43,5 +43,5 @@ except Exception:  # pragma: no cover - source checkout without metadata
     __version__ = "0.3.1"
 
 #: Path of the starter predicate registry for phone and voice callers. Pass it
-#: as ``predicates=`` to :meth:`RecallMemory.open` or set ``POLIGN_PREDICATES``.
+#: as ``predicates=`` to :meth:`RecallMemory.open` or set ``RECALL_PREDICATES``.
 VOICE_REGISTRY = str(resources.files(__name__).joinpath("registry_voice.json"))

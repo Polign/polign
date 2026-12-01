@@ -47,7 +47,7 @@ The last command prints a key that starts with `rcl_`, once. That is the only
 credential the plugin needs; the namespace it names is where the memories
 live. Both servers listen on loopback by default. `-store` takes an S3, GCS or
 Azure URL as well as a local path, and a database that requires keys takes its
-key in `POLIGN_API_KEY`; see [Run polign_db](https://polign.com/developers).
+key in `RECALL_BACKEND_KEY`; see [Run polign_db](https://polign.com/developers).
 
 ## Install the plugin
 

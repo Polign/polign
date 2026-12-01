@@ -75,7 +75,7 @@ def bridge(tmp_path, url, cli):
     memory = RecallMemory.open(
         command=[cli, "mcp", "-memory-only", "-write", "-typed"],
         timeout=5,
-        env={"POLIGN_URL": url, "POLIGN_API_KEY": "", "POLIGN_COLLECTION": "vapi_test"},
+        env={"RECALL_BACKEND": "polign", "RECALL_BACKEND_URL": url, "RECALL_COLLECTION": "vapi_test"},
     )
 
     async def resolve(message):
@@ -183,8 +183,9 @@ def test_runnable_example_over_http(tmp_path):
                 "PUBLIC_BASE_URL": "https://example.test",
                 "VERIFY_BASE_URL": origin,
                 "RECALL_DATA_DIR": str(tmp_path / "app-data"),
-                "POLIGN_URL": url,
-                "POLIGN_COLLECTION": "vapi_example_test",
+                "RECALL_BACKEND": "polign",
+                "RECALL_BACKEND_URL": url,
+                "RECALL_COLLECTION": "vapi_example_test",
             }
         )
         with open(tmp_path / "app.log", "wb") as log:

@@ -23,8 +23,10 @@ URL does not carry one. A collection is a named group of memories in the
 database. The default is `recall_lexical_v1`. Changing the connection or
 collection does not copy your existing memories into it. `RECALL_PREDICATES`
 selects a custom memory registry JSON file. Keep these environment settings in
-the terminal that starts Claude. The names used before recall 0.23
-(`POLIGN_URL`, `POLIGN_API_KEY`, `POLIGN_COLLECTION`) still work.
+the terminal that starts Claude. Recall 0.28 removed
+the names used before 0.23 (`POLIGN_URL`, `POLIGN_API_KEY`,
+`POLIGN_COLLECTION`, `POLIGN_RECALL_HOME`); where one would have been used, it
+stops and names the replacement.
 
 If you have run `recall setup`, its saved configuration takes precedence over
 these environment variables. Change it with the command below.

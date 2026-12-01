@@ -20,6 +20,23 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(result.stdout, "saved-connection\n")
             self.assertEqual(result.stderr, "")
 
+    def test_recall_home_launcher_wins_only_when_there_is_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old, new = Path(tmp) / "old", Path(tmp) / "new"
+            for directory in (old, new):
+                directory.mkdir()
+            (old / "launch").write_text("#!/bin/sh\necho old\n")
+            (old / "launch").chmod(0o700)
+            env = os.environ | {"RECALL_HOME": str(new), "POLIGN_RECALL_HOME": str(old), "PATH": "/does/not/exist"}
+
+            def start():
+                return subprocess.run(["/bin/sh", str(START)], env=env, capture_output=True, text=True, check=True).stdout
+
+            self.assertEqual(start(), "old\n")
+            (new / "launch").write_text("#!/bin/sh\necho new\n")
+            (new / "launch").chmod(0o700)
+            self.assertEqual(start(), "new\n")
+
     def test_manual_connection_keeps_environment_and_arguments(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

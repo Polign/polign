@@ -27,7 +27,7 @@ wait_calls() {
 
 run_agent() { # run_agent NAME IMAGE VOLUME RECALL
   podman run -d --name "$1" --network host -v "$3":/work -v "$KEY":/run/secrets/openai.key:ro \
-    -e RECALL="$4" -e AGENT_ID=demo-migrator -e POLIGN_URL=http://127.0.0.1:23000 "$2" >/dev/null
+    -e RECALL="$4" -e AGENT_ID=demo-migrator -e RECALL_BACKEND=polign -e RECALL_BACKEND_URL=http://127.0.0.1:23000 "$2" >/dev/null
 }
 
 # usage VOLUME: model calls and tokens across every process that worked on
