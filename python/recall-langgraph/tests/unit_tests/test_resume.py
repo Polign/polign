@@ -74,8 +74,15 @@ def test_each_message_is_recorded_once_in_order(client):
         ("assistant", "Checking.\ngrep()", ""),
     ]
     # a message built by hand without an id is told apart by its content
-    assert resume.record([HumanMessage("no id")]) == 1
-    assert resume.record([HumanMessage("no id")]) == 0
+    # (langchain-core 1.9 gives every new message an id, so clear it here)
+    first, again = HumanMessage("no id"), HumanMessage("no id")
+    first.id = again.id = None
+    assert resume.record([first]) == 1
+    assert resume.record([again]) == 0
+    # a message that has an id is recorded once however often it is passed
+    sent = HumanMessage("sent once")
+    assert resume.record([sent]) == 1
+    assert resume.record([sent]) == 0
 
 
 def test_long_tool_arguments_are_shortened_only_in_the_brief(client):

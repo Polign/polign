@@ -557,8 +557,8 @@ def _brief(message: BaseMessage) -> str | None:
 def _key(message: BaseMessage) -> str:
     if message.id:
         return message.id
-    # LangGraph's add_messages gives every message an id, so this is only for
-    # lists built by hand.
+    # LangGraph's add_messages, and from 1.9 langchain-core itself, give every
+    # message an id, so this is only for messages whose id was cleared.
     body = json.dumps([message.type, message.content, getattr(message, "tool_call_id", None)],
                       default=str, sort_keys=True)
     return "sha256:" + hashlib.sha256(body.encode()).hexdigest()
