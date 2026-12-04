@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "recall-openai-agents"
-version = "0.1.0"
+version = "0.2.0"
 description = "Session memory for the OpenAI Agents SDK, backed by Recall by Polign"
 readme = "README.md"
 license = "Apache-2.0"
@@ -21,7 +21,7 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = [
-    "polign-recall>=0.23.0",
+    "polign-recall>=0.28.0,<2",
     "openai-agents>=0.3,<1",
 ]
 
